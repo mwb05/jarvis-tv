@@ -1,0 +1,11 @@
+{
+  "name": "jarvis-tv",
+  "appName": "Jarvis TV",
+  "version": "1.0.0",
+  "description": "Jarvis TV: a custom home screen for a Samsung TV, with a keeper service that brings it back when an app closes and lets Jarvis control the TV over the internet.",
+  "packageType": "app",
+  "appPath": "app/index.html",
+  "serviceFile": "service/keeper.js",
+  "keys": ["ColorF0Red", "ColorF1Green", "ColorF2Yellow", "ColorF3Blue"],
+  "license": "MIT"
+}
