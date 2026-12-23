@@ -1,272 +1,94 @@
-/* Jarvis TV home screen. Runs in the TV's browser engine (Chrome 56 on a 2018 Samsung): ES5 only.
- * Data comes from the TV keeper on 127.0.0.1:8097 (it talks to Jarvis over the internet). If the
- * keeper is not answering, the app tiles still work: they fall back to the TV's own app launcher. */
+/* Jarvis TV screen = the DVD library, nothing else (Matt, 2026-12-22: "please just have it autolaunch to
+ * the dvd library. i don't need the rest of the apps. i will still use the samsung smarthub for those").
+ *
+ * Opening TizenBrew (the Jarvis TV module is its autolaunch) lands here, and this page goes straight to
+ * the library's TV mode (app/movies/tv/route.js on Jarvis, reached over the internet through the public
+ * edge). The keeper (TizenBrew service on the TV, 127.0.0.1:8097) hands over the TV's own sign-in link
+ * (relay /api/tiles -> library.url, paired TVs only), so the TV signs itself in at every launch and no
+ * PIN is ever typed with the remote. No link yet (keeper still starting, not paired): the plain library
+ * page, which asks for the username and PIN once and remembers them for 30 days.
+ *
+ * Back from the library's home page lands on this page again: that closes TizenBrew, back to Samsung's
+ * Home bar. ES5 only (the 2018-era engine rules still apply to the keeper's copy of this file).
+ */
 (function () {
   if (window.__jarvisTvApp) return;
   window.__jarvisTvApp = true;
 
   var KEEPER = window.JARVIS_TV_KEEPER || 'http://127.0.0.1:8097';
-  var TV_API = window.JARVIS_TV_API || 'http://127.0.0.1:8001';
-  var APP_VERSION = '1.0.0';
+  var LIBRARY = 'https://gmktec-jarvis.tail8696fc.ts.net:10000/movies/tv';
+  var APP_VERSION = '2.0.0';
+  var MEDIA_KEYS = ['MediaPlayPause', 'MediaPlay', 'MediaPause', 'MediaFastForward', 'MediaRewind', 'MediaStop'];
+  var going = false, failTimer = null;
 
-  var DEFAULT_APPS = [
-    { key: 'netflix', name: 'Netflix', ids: ['3201907018807', '11101200001'], color: '#e50914' },
-    { key: 'youtube', name: 'YouTube', ids: ['111299001912'], color: '#ff0000' },
-    { key: 'prime', name: 'Prime Video', ids: ['3201910019365', 'org.tizen.ignition'], color: '#00a8e1' },
-    { key: 'disney', name: 'Disney+', ids: ['3201901017640'], color: '#113ccf' },
-    { key: 'hulu', name: 'Hulu', ids: ['3201601007625'], color: '#1ce783' }
-  ];
-  var EXTRA = [
-    { key: 'source', name: 'TV & Inputs', action: 'source' },
-    { key: 'samsung', name: 'Samsung Home', action: 'samsung' },
-    { key: 'refresh', name: 'Refresh', action: 'refresh' }
-  ];
-
-  var state = { apps: DEFAULT_APPS, installed: {}, paired: null, code: null, tiles: null, keeper: null, reloadAt: 0 };
-  var focus = { row: 0, col: 0 };
-  var rows = [[], []];
-  var overlayOn = false, lastOverlayAt = 0, firstReloadAt = null;
-
-  // ---- helpers ---------------------------------------------------------------------------------
   function $(id) { return document.getElementById(id); }
-  function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; }
-  function xhr(method, url, timeout, cb) {
-    var x = new XMLHttpRequest();
-    var done = false;
-    function fin(err, status, text) { if (done) return; done = true; if (cb) cb(err, status, text); }
-    try { x.open(method, url, true); } catch (e) { return fin(e); }
-    x.timeout = timeout || 5000;
-    x.onload = function () { fin(null, x.status, x.responseText); };
-    x.onerror = function () { fin(new Error('network')); };
-    x.ontimeout = function () { fin(new Error('timeout')); };
-    try { x.send(); } catch (e) { fin(e); }
+  function exitApp() {
+    try { tizen.application.getCurrentApplication().exit(); return; } catch (e) {}
+    say('Press Home to leave.');
   }
-  function getJson(url, timeout, cb) {
-    xhr('GET', url, timeout, function (err, status, text) {
-      if (err || status !== 200) return cb(err || new Error('HTTP ' + status));
-      var j; try { j = JSON.parse(text); } catch (e) { return cb(e); }
-      cb(null, j);
-    });
-  }
-  var msgTimer = null;
-  function say(text) {
-    var m = $('jt-msg'); if (!m) return;
-    m.textContent = text; m.className = 'jt-msg on';
-    clearTimeout(msgTimer);
-    msgTimer = setTimeout(function () { m.className = 'jt-msg'; }, 4000);
-  }
+  function say(text) { var m = $('jt-lib-msg'); if (m) m.textContent = text; }
 
-  // ---- building the screen ---------------------------------------------------------------------
-  function build() {
+  function screen() {
     var boot = $('boot'); if (boot) boot.parentNode.removeChild(boot);
-    var root = el('div'); root.id = 'jt';
-    var top = el('div', 'jt-top');
-    var left = el('div');
-    var clock = el('div', 'jt-clock'); clock.id = 'jt-clock';
-    var date = el('div', 'jt-date'); date.id = 'jt-date';
-    left.appendChild(clock); left.appendChild(date);
-    var right = el('div', 'jt-weather');
-    var temp = el('div', 'jt-temp'); temp.id = 'jt-temp';
-    var wtext = el('div', 'jt-wtext'); wtext.id = 'jt-wtext';
-    right.appendChild(temp); right.appendChild(wtext);
-    top.appendChild(left); top.appendChild(right);
-    root.appendChild(top);
-
-    var pair = el('div', 'jt-pair'); pair.id = 'jt-pair';
-    root.appendChild(pair);
-
-    root.appendChild(el('div', 'jt-row-title', 'Watch'));
-    var r0 = el('div', 'jt-row'); r0.id = 'jt-row0'; root.appendChild(r0);
-    root.appendChild(el('div', 'jt-row-title', 'TV'));
-    var r1 = el('div', 'jt-row'); r1.id = 'jt-row1'; r1.style.height = '236px'; root.appendChild(r1);
-    root.appendChild(el('div', 'jt-row-title', 'Jarvis'));
-    var cards = el('div', 'jt-cards'); cards.id = 'jt-cards'; root.appendChild(cards);
-
-    var status = el('div', 'jt-status'); status.id = 'jt-status'; root.appendChild(status);
-    var msg = el('div', 'jt-msg'); msg.id = 'jt-msg'; root.appendChild(msg);
-    var ov = el('div', 'jt-overlay'); ov.id = 'jt-overlay'; root.appendChild(ov);
-    document.body.appendChild(root);
+    var css = document.createElement('style');
+    css.textContent = 'html,body{margin:0;height:100%;background:#141414;color:#f2f2f2;font-family:"Samsung One","SamsungOne",Arial,sans-serif;overflow:hidden}' +
+      '#jt-lib{position:absolute;left:0;right:0;top:36%;text-align:center}' +
+      '#jt-lib h1{color:#e50914;font-size:80px;margin:0 0 28px 0}' +
+      '#jt-lib p{font-size:34px;opacity:.85;margin:0}' +
+      '#jt-lib-ver{position:absolute;right:40px;bottom:30px;font-size:20px;opacity:.35}';
+    document.head.appendChild(css);
+    var box = document.createElement('div'); box.id = 'jt-lib';
+    var h = document.createElement('h1'); h.textContent = 'Movies & TV';
+    var p = document.createElement('p'); p.id = 'jt-lib-msg'; p.textContent = 'Opening the DVD library...';
+    box.appendChild(h); box.appendChild(p);
+    var v = document.createElement('div'); v.id = 'jt-lib-ver'; v.textContent = 'Jarvis TV ' + APP_VERSION;
+    document.body.appendChild(box); document.body.appendChild(v);
   }
 
-  function renderTiles() {
-    var r0 = $('jt-row0'), r1 = $('jt-row1');
-    r0.innerHTML = ''; r1.innerHTML = '';
-    rows = [[], []];
-    var list = state.apps || DEFAULT_APPS;
-    for (var i = 0; i < list.length; i++) {
-      var a = list[i];
-      if (a.key === 'browser') continue;
-      var allGone = a.ids && a.ids.length && a.ids.every(function (id) { return state.installed[id] === false; });
-      if (allGone) continue; // the TV says it is not installed
-      var t = el('div', 'jt-tile', a.name);
-      t.style.background = a.color || '#2a3448';
-      r0.appendChild(t);
-      rows[0].push({ node: t, app: a });
-    }
-    for (var k = 0; k < EXTRA.length; k++) {
-      var tt = el('div', 'jt-tile small', EXTRA[k].name);
-      r1.appendChild(tt);
-      rows[1].push({ node: tt, extra: EXTRA[k] });
-    }
-    if (focus.col >= rows[focus.row].length) focus.col = Math.max(0, rows[focus.row].length - 1);
-    paintFocus();
+  // The TV's sign-in link from the keeper, or null. Gives up after `tries` x 1 s (keeper still starting).
+  function signInLink(tries, cb) {
+    var x = new XMLHttpRequest(), done = false;
+    function fin(url) { if (done) return; done = true; cb(url); }
+    function again() { if (done) return; done = true; if (tries > 1) setTimeout(function () { signInLink(tries - 1, cb); }, 1000); else cb(null); }
+    try { x.open('GET', KEEPER + '/state', true); } catch (e) { return again(); }
+    x.timeout = 2500;
+    x.onload = function () {
+      var j = null; try { j = JSON.parse(x.responseText); } catch (e) {}
+      var url = j && j.tiles && j.tiles.library && j.tiles.library.url;
+      if (url && /^https:\/\//.test(url)) return fin(url);
+      // Keeper up and paired but its tiles not fetched yet: give it a moment. Not paired: no link coming.
+      if (j && j.paired === false) return fin(null);
+      again();
+    };
+    x.onerror = again; x.ontimeout = again;
+    try { x.send(); } catch (e) { again(); }
   }
 
-  function paintFocus() {
-    for (var r = 0; r < rows.length; r++) for (var c = 0; c < rows[r].length; c++) {
-      rows[r][c].node.className = rows[r][c].node.className.replace(/ ?focus/g, '') + ((r === focus.row && c === focus.col) ? ' focus' : '');
-    }
-  }
-
-  function renderInfo() {
-    var tl = state.tiles || {};
-    var w = tl.weather;
-    $('jt-temp').textContent = w ? (w.temp + '\u00b0') : '';
-    $('jt-wtext').textContent = w ? (w.text + '  \u2022  ' + w.high + '\u00b0 / ' + w.low + '\u00b0' + (w.label ? '  \u2022  ' + w.label : '')) : '';
-    var pair = $('jt-pair');
-    if (state.paired === false && state.code) {
-      pair.innerHTML = '';
-      pair.appendChild(document.createTextNode('Link this TV: text or tell Jarvis'));
-      pair.appendChild(el('b', null, 'TV code ' + state.code));
-      pair.className = 'jt-pair on';
-    } else pair.className = 'jt-pair';
-    var cards = $('jt-cards'); cards.innerHTML = '';
-    var list = (tl.cards || []);
-    if (!list.length) {
-      var c0 = el('div', 'jt-card');
-      c0.appendChild(el('h3', null, 'Jarvis'));
-      c0.appendChild(el('p', null, state.keeper ? (state.paired ? 'Say "Hey Jarvis, put ... on the TV".' : 'Waiting to be linked.') : 'Keeper not running: app tiles still work.'));
-      cards.appendChild(c0);
-    }
-    for (var i = 0; i < list.length && i < 6; i++) {
-      var c = el('div', 'jt-card');
-      c.appendChild(el('h3', null, list[i].title || ''));
-      c.appendChild(el('p', null, list[i].body || ''));
-      cards.appendChild(c);
-    }
-    $('jt-status').textContent = 'Jarvis TV ' + APP_VERSION + (state.keeper ? '  \u2022  keeper ' + state.keeper : '  \u2022  keeper offline');
-  }
-
-  function tick() {
-    var d = new Date();
-    var h = d.getHours(), m = d.getMinutes();
-    var ap = h >= 12 ? 'PM' : 'AM';
-    h = h % 12; if (h === 0) h = 12;
-    $('jt-clock').textContent = h + ':' + (m < 10 ? '0' : '') + m + ' ' + ap;
-    var days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
-    var months = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
-    $('jt-date').textContent = days[d.getDay()] + ', ' + months[d.getMonth()] + ' ' + d.getDate();
-  }
-
-  // ---- overlay (cameras, a page, a message from Jarvis) ----------------------------------------
-  function showOverlay(o) {
-    var ov = $('jt-overlay'); ov.innerHTML = '';
-    if (o.kind === 'image' || /\.(jpg|jpeg|png|gif)(\?|$)/i.test(o.url || '')) {
-      var img = el('img'); img.src = o.url; ov.appendChild(img);
-    } else if (o.url) {
-      var f = el('iframe'); f.src = o.url; ov.appendChild(f);
-    } else {
-      ov.appendChild(el('div', 'jt-otext', (o.title ? o.title + '\n\n' : '') + (o.text || '')));
-    }
-    ov.appendChild(el('div', 'jt-ohint', 'Back to close'));
-    ov.className = 'jt-overlay on';
-    overlayOn = true;
-    if (o.kind === 'toast') setTimeout(closeOverlay, 12000);
-  }
-  function closeOverlay() {
-    if (!overlayOn) return;
-    var ov = $('jt-overlay'); ov.className = 'jt-overlay'; ov.innerHTML = '';
-    overlayOn = false;
-    xhr('GET', KEEPER + '/overlay-done', 2000);
-  }
-
-  // ---- actions ---------------------------------------------------------------------------------
-  function launchDirect(app, i) {
-    i = i || 0;
-    if (!app.ids || i >= app.ids.length) { say(app.name + ' did not open'); return; }
-    var id = app.ids[i];
-    if (window.tizen && tizen.application && tizen.application.launch) {
-      try {
-        tizen.application.launch(id, function () {}, function () { launchDirect(app, i + 1); });
-        return;
-      } catch (e) {}
-    }
-    xhr('POST', TV_API + '/api/v2/applications/' + id, 5000, function (err, status) {
-      if (err || status >= 300) launchDirect(app, i + 1);
-    });
-  }
-  function openApp(app) {
-    say('Opening ' + app.name + '...');
-    xhr('GET', KEEPER + '/launch?app=' + encodeURIComponent(app.key), 8000, function (err, status) {
-      if (!err && status === 200) return;
-      launchDirect(app);
-    });
-  }
-  function doExtra(x) {
-    if (x.action === 'source') { xhr('GET', KEEPER + '/key?key=KEY_SOURCE', 3000, function (err) { if (err) say('Use the Source button on the remote'); }); }
-    else if (x.action === 'samsung') { say('Press Home again within a minute to stay on Samsung\'s bar'); xhr('GET', KEEPER + '/key?key=KEY_HOME', 3000); }
-    else if (x.action === 'refresh') { location.reload(); }
-  }
-  function activate() {
-    var t = rows[focus.row][focus.col];
-    if (!t) return;
-    if (t.app) openApp(t.app); else if (t.extra) doExtra(t.extra);
-  }
-
-  function onKey(e) {
-    var k = e.keyCode;
-    if (overlayOn) {
-      if (k === 10009 || k === 8 || k === 27 || k === 13) { closeOverlay(); e.preventDefault(); }
-      return;
-    }
-    if (k === 37) { if (focus.col > 0) focus.col--; }
-    else if (k === 39) { if (focus.col < rows[focus.row].length - 1) focus.col++; }
-    else if (k === 38) { if (focus.row > 0) { focus.row--; focus.col = Math.min(focus.col, rows[focus.row].length - 1); } }
-    else if (k === 40) { if (focus.row < rows.length - 1) { focus.row++; focus.col = Math.min(focus.col, rows[focus.row].length - 1); } }
-    else if (k === 13) { activate(); }
-    else if (k === 10009) { e.preventDefault(); return; } // Back on our home screen: stay here
-    else return;
-    e.preventDefault();
-    paintFocus();
-  }
-
-  // ---- keeper polling --------------------------------------------------------------------------
-  function poll() {
-    getJson(KEEPER + '/state', 4000, function (err, j) {
-      if (err) {
-        if (state.keeper !== null) { state.keeper = null; renderInfo(); }
-        return;
-      }
-      var appsChanged = JSON.stringify(j.apps || null) !== JSON.stringify(state.apps) || JSON.stringify(j.installed || {}) !== JSON.stringify(state.installed);
-      state.keeper = j.keeper; state.paired = j.paired; state.code = j.code; state.tiles = j.tiles;
-      if (j.apps && j.apps.length) state.apps = j.apps;
-      state.installed = j.installed || {};
-      if (appsChanged) renderTiles();
-      renderInfo();
-      if (firstReloadAt === null) firstReloadAt = j.reloadAt || 0;
-      else if (j.reloadAt && j.reloadAt !== firstReloadAt) { location.reload(); return; }
-      if (j.overlay && j.overlay.at && j.overlay.at !== lastOverlayAt) { lastOverlayAt = j.overlay.at; showOverlay(j.overlay); }
-    });
-  }
-
-  function registerKeys() {
-    try {
-      if (window.tizen && tizen.tvinputdevice) {
-        ['ColorF0Red', 'ColorF1Green', 'ColorF2Yellow', 'ColorF3Blue'].forEach(function (k) { try { tizen.tvinputdevice.registerKey(k); } catch (e) {} });
-      }
-    } catch (e) {}
+  function go() {
+    if (going) return;
+    going = true;
+    say('Opening the DVD library...');
+    clearTimeout(failTimer);
+    failTimer = setTimeout(function () {
+      going = false;
+      say('Can\'t reach the DVD library right now. Check the TV is online, then press OK to try again.');
+    }, 30000);
+    signInLink(6, function (url) { location.href = url || LIBRARY; });
   }
 
   function start() {
-    build();
-    renderTiles();
-    renderInfo();
-    tick();
-    setInterval(tick, 10000);
-    registerKeys();
-    document.addEventListener('keydown', onKey);
-    poll();
-    setInterval(poll, 4000);
+    screen();
+    try { for (var i = 0; i < MEDIA_KEYS.length; i++) { try { tizen.tvinputdevice.registerKey(MEDIA_KEYS[i]); } catch (e) {} } } catch (e) {}
+    document.addEventListener('keydown', function (e) {
+      if (e.keyCode === 10009) { e.preventDefault(); exitApp(); }
+      else if (e.keyCode === 13) { e.preventDefault(); going = false; go(); }
+    });
+    // Came back here with Back from the library = leaving (a fresh launch is type 0, so it never exits at start).
+    var back = false;
+    try { back = performance.navigation.type === 2; } catch (e) {}
+    window.addEventListener('pageshow', function (ev) { if (ev.persisted) exitApp(); });
+    if (back) { exitApp(); return; }
+    setTimeout(go, 200);
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
 })();
